@@ -108,7 +108,7 @@ def _tk_available():
         root = create_evidence_root()
         root.withdraw()
         root.destroy()
-    except tk.TclError:
+    except (tk.TclError, pytest.skip.Exception):
         return False
     return True
 
