@@ -2,7 +2,7 @@
 
 > Power system studies in Python, with a desktop GUI and MCP tools for AI agents
 
-Preliminary release **0.1.0**. [Spanish version](README.es.md).
+Preliminary release **0.2.0**. [Spanish version](README.es.md).
 
 [![Tests](https://github.com/BLITZmain2048/power_machine/actions/workflows/tests.yml/badge.svg)](https://github.com/BLITZmain2048/power_machine/actions/workflows/tests.yml)
 ![Python 3.10–3.13](https://img.shields.io/badge/python-3.10%20to%203.13-blue)

@@ -2,7 +2,7 @@
 
 > Estudios de sistemas eléctricos de potencia en Python, con GUI de escritorio y herramientas MCP para agentes de IA
 
-Versión preliminar **0.1.0**. [English version](README.md).
+Versión preliminar **0.2.0**. [English version](README.md).
 
 [![Tests](https://github.com/BLITZmain2048/power_machine/actions/workflows/tests.yml/badge.svg)](https://github.com/BLITZmain2048/power_machine/actions/workflows/tests.yml)
 ![Python 3.10–3.13](https://img.shields.io/badge/python-3.10%20to%203.13-blue)

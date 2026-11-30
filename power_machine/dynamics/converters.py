@@ -62,6 +62,8 @@ class StaticGeneratorRMS:
     _admittance: complex | None = field(default=None, init=False, repr=False)
     _lf_voltage: complex | None = field(default=None, init=False, repr=False)
     reference_frequency_pu: float = field(default=1.0, init=False)
+    constant_pq: bool = False
+    _power_pu: complex | None = field(default=None, init=False, repr=False)
 
     def set_reference_frequency(self, value_pu: float) -> None:
         'Set reference speed in p.u. for the dq delay without an external PLL. Nominal-frame coordinates follow the StaticGenerator and PLL RMS reference-frame conventions.'
@@ -73,6 +75,14 @@ class StaticGeneratorRMS:
         if gen.get("class") != "ElmGenstat":
             raise _coded_error(ValueError, 'invalid_converters_data', 'ElmGenstat is required')
         p = gen.get("params") or {}
+        rms_model = gen.get("rms_model")
+        if rms_model == "constant_pq":
+            return cls(str(gen["id"]), str(gen["path"]), str(gen["bus"]), 0,
+                       _finite_positive(p.get("sgn"), "sgn [MVA]"),
+                       int(_finite_positive(p.get("ngnum"), "ngnum")),
+                       s_base_mva=s_base_mva, controlled=controlled, constant_pq=True)
+        if rms_model is not None:
+            raise ValueError(f"Unknown static generator RMS model: {rms_model!r}")
         if p.get("iSimModel") is None:
             raise _coded_error(ValueError, 'missing_converters_data', 'Missing iSimModel')
         mode = int(p["iSimModel"])
@@ -87,6 +97,8 @@ class StaticGeneratorRMS:
                    min_voltage_pu=float(p.get("umin", 0.0)))
 
     def __post_init__(self) -> None:
+        if self.constant_pq and (self.controlled or self.angle_delay or self.mode != 0):
+            raise ValueError("Constant-PQ generation cannot use current control or angle delay")
         if self.mode not in (0, 1, 3):
             raise _coded_error(ValueError, 'invalid_converters_data', 'Unknown ElmGenstat RMS mode')
         _finite_positive(self.s_rated_mva, "sgn [MVA]")
@@ -123,6 +135,9 @@ class StaticGeneratorRMS:
             raise _coded_error(ValueError, 'invalid_converters_data', 'Load flow must be finite and voltage must be nonzero')
         current = (s_mva / self.s_base_mva / v).conjugate()
         self._lf_voltage = v
+        if self.constant_pq:
+            self._power_pu = s_mva / self.s_base_mva
+            return np.empty(0)
         if self.mode == 3:
             self._admittance = current / v
             self.discrete_state["admittance_pu"] = self._admittance
@@ -176,6 +191,8 @@ class StaticGeneratorRMS:
     def current_injection(self, x: np.ndarray, v: complex) -> complex:
         if self._lf_voltage is None:
             raise _coded_error(ValueError, 'invalid_converters_data', 'Load-flow initialization is required')
+        if self.constant_pq:
+            return (self._power_pu / v).conjugate() if v else 0j
         if self.mode == 3:
             return complex(self._admittance) * complex(v)
         if self.controlled and not self.discrete_state.get("control_bound"):

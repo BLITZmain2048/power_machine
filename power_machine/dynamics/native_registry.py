@@ -3,6 +3,11 @@ from power_machine.dynamics.errors import coded_error as _coded_error
 from .avr_ieeet1 import IEEET1AVR, AVR_PROFILES, REF_IDENTIFIED_STATUS
 from .governors_ieeeg import IEEEG1Governor, IEEEG3Governor
 from .load_general import GeneralLoad
+from .avr_ac import AC1A, AC4A
+from .pss_native import PSS2B
+from .wecc_standard import REGC_A, REEC_B
+from .protection_vf import VFROCOF
+from .sexs_tgov1 import SEXS, TGOV1
 
 CONTROLLER_MODELS = {
     "avr_IEEET1.BlkDef": IEEET1AVR,
@@ -11,6 +16,46 @@ CONTROLLER_MODELS = {
 }
 LOAD_MODELS = {"general_load_t1": GeneralLoad}
 VALIDATION_STATUS = 'Not validated against the external reference. Standard IEEE equations without exported BlkDef'
+
+STANDARD_CONTROL_MODELS = {
+    "AC1A": AC1A,
+    "AC4A": AC4A,
+    "PSS2B": PSS2B,
+    "REGC_A": REGC_A,
+    "REEC_B": REEC_B,
+    "V_F_ROCOF": VFROCOF,
+    "IEEET1": IEEET1AVR,
+    "IEEEG1": IEEEG1Governor,
+    "IEEEG3": IEEEG3Governor,
+    "SEXS": SEXS,
+    "TGOV1": TGOV1,
+}
+
+STANDARD_CONTROL_SLOTS = {
+    "avr": ("AC1A", "AC4A", "IEEET1", "SEXS"),
+    "pss": ("PSS2B",),
+    "governor": ("IEEEG1", "IEEEG3", "TGOV1"),
+    "regc": ("REGC_A",),
+    "reec": ("REEC_B",),
+    "protection": ("V_F_ROCOF",),
+}
+
+
+def standard_controller(generator, configuration, slot, **kwargs):
+    """Build a named native model declared explicitly in model.json."""
+    if slot not in configuration:
+        return None
+    entry = configuration[slot]
+    path = f"{generator['path']}/native/{slot}"
+    if not isinstance(entry, dict) or entry.keys() - {"model", "parameters"}:
+        raise ValueError(f"{path}: expected a model and optional parameters")
+    name = entry.get("model")
+    if name not in STANDARD_CONTROL_SLOTS[slot]:
+        raise ValueError(f"{path}: invalid native model {name!r}")
+    parameters = entry.get("parameters", {})
+    if not isinstance(parameters, dict):
+        raise ValueError(f"{path}: expected named parameters")
+    return STANDARD_CONTROL_MODELS[name](f"{generator['id']}:{slot}", path, parameters, **kwargs)
 
 
 class NativeControllerCatalog:

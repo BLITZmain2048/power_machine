@@ -1,6 +1,6 @@
 """Power Machine public API."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .api import (CctOptions, CctResult, ContingencyOptions, ContingencyResult, GenericStudyResult, InvalidModelError,
                   LoadflowOptions, LoadflowResult, MissingStudyDataError, Network, PowerMachineError,

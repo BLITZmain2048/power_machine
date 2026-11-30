@@ -32,12 +32,14 @@ KINDS = {
     'short_circuit': tr('integration.three_phase_short_circuit'), 'clear_short_circuit': tr('integration.clear_short_circuit'),
     'switch_element': tr('integration.element_switching'), 'switch': tr('integration.breaker_switching'),
     'load_step': tr('integration.load_step'), 'gen_trip': tr('integration.generator_trip'),
+    'bus_load_step': tr('events.kind.bus_load_step'),
 }
 TARGET_CLASSES = {
     'short_circuit': {'ElmTerm'}, 'clear_short_circuit': {'ElmTerm'},
     'switch_element': {'ElmLne', 'ElmTr2', 'ElmTr3', 'ElmZpu'},
     'switch': {'StaSwitch', 'ElmCoup'}, 'load_step': {'ElmLod'},
     'gen_trip': {'ElmSym', 'ElmGenstat', 'ElmPvsys'},
+    'bus_load_step': {'ElmTerm'},
 }
 
 
@@ -84,6 +86,11 @@ def validate_events(events, options, index, energized=None, gen_trip_supported=F
                 value = params.get(key)
                 if not isinstance(value, (int, float)) or not math.isfinite(value) or value < -100:
                     errors.append(tr('integration.the_step_must_be_finite_and_at'))
+        if kind == 'bus_load_step':
+            values = [params.get(key, 0.) for key in ('dp_mw', 'dq_mvar')]
+            if not params or any(not isinstance(value, (int, float)) or not math.isfinite(value)
+                                 for value in values):
+                errors.append(tr('events.invalid_absolute_load_step'))
     return list(dict.fromkeys(errors))
 
 
@@ -253,6 +260,7 @@ class EventsForm:
         self.params = {}
         fields = {'short_circuit': [('r_ohm', 'events.rf', '0'), ('x_ohm', 'events.xf', '0')],
                   'load_step': [('dp_pct', 'events.dp', '10'), ('dq_pct', 'events.dq', '0')],
+                  'bus_load_step': [('dp_mw', 'events.dp_mw', '0'), ('dq_mvar', 'events.dq_mvar', '0')],
                   'switch_element': [('action', 'events.action', 'open')], 'switch': [('action', 'events.action', 'open')]}.get(kind, [])
         for key, label, default in fields:
             ttk.Label(self.param_frame, text=tr(label)).pack(side='left', padx=(0, 6))
@@ -307,7 +315,10 @@ class EventsForm:
         self.tree.configure(height=max(2,min(6,len(self.rows))))
         self.tree.delete(*self.tree.get_children())
         for i, row in enumerate(self.rows):
-            units = {'r_ohm': tr('events.rf'), 'x_ohm': tr('events.xf'), 'dp_pct': tr('events.dp'), 'dq_pct': tr('events.dq'), 'action': tr('events.action')}
+            units = {'r_ohm': tr('events.rf'), 'x_ohm': tr('events.xf'),
+                     'dp_pct': tr('events.dp'), 'dq_pct': tr('events.dq'),
+                     'dp_mw': tr('events.dp_mw'), 'dq_mvar': tr('events.dq_mvar'),
+                     'action': tr('events.action')}
             params = ', '.join(f'{units.get(k, k)}: {tr("events." + str(v)) if k == "action" else parameter_display(v)}' for k, v in row.get('params', {}).items())
             self.tree.insert('', 'end', iid=str(i), values=(display_value(row['time_s'],'time_s'), kind_label(row['kind']), element_label(self.index.get(row['target_id'], {}), self.index), params))
         callback = getattr(self, 'on_rows_changed', None)

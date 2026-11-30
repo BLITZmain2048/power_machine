@@ -1,4 +1,4 @@
-"""Public API contract tests for the typed 0.1.0 facade."""
+"""Public API contract tests for the typed 0.2.0 facade."""
 from __future__ import annotations
 import pytest
 
@@ -25,7 +25,7 @@ def _sc_data() -> Path:
 
 def test_public_import_is_lazy_for_gui_modules():
     import subprocess, sys
-    subprocess.run([sys.executable, "-c", "import sys, power_machine; assert power_machine.__version__ == '0.1.0'; assert 'tkinter' not in sys.modules; assert 'matplotlib' not in sys.modules"], check=True)
+    subprocess.run([sys.executable, "-c", "import sys, power_machine; assert power_machine.__version__ == '0.2.0'; assert 'tkinter' not in sys.modules; assert 'matplotlib' not in sys.modules"], check=True)
 
 
 

@@ -12,7 +12,7 @@ def test_cli_version_and_documented_commands(capsys):
     with pytest.raises(SystemExit) as exited:
         main(["--version"])
     assert exited.value.code == EXIT_SUCCESS
-    assert "0.1.0" in capsys.readouterr().out
+    assert "0.2.0" in capsys.readouterr().out
     commands = _parser()._subparsers._group_actions[0].choices
     assert {"doctor", "batch", "gui", "mcp", "lf", "sc", "rms", "cct", "qds"} <= set(commands)
 

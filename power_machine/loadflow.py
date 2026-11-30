@@ -274,7 +274,7 @@ def run_loadflow(model: dict, scenario: dict | None = None,
     "Solve AC power flow per referenced island using a reusable network snapshot.\n\nOptions include backend=\"auto\"|\"dense\"|\"sparse\", diagnostic_condition=False,\nmissing=\"error\"|\"open\", q_limits, base_result and warm_start. Missing data\nremain explicit. The input model and scenario are not modified."
     options = options or {}
     base_voltages = {}
-    if scenario and options.get("warm_start", True):
+    if (scenario or options.get("base_result") is not None) and options.get("warm_start", True):
         base_result = options.get("base_result")
         if base_result is None:
             base_options = {**options, "warm_start": False}

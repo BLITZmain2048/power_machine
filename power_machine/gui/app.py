@@ -1025,7 +1025,10 @@ class Application(BenchmarkActions, PanelCoordination, ViewActions, StudyActions
     def start_simulation(self):
         if not self.available():
             return
-        if self.model.get('meta', {}).get('benchmark') == 'ieee39' and (not self.document.study.events or self.document.study.ldf_options.get('gui_classical_event')):
+        from power_machine.dynamics.standard_rms import has_native_rms
+        native = has_native_rms(self.model)
+        if (not native and self.model.get('meta', {}).get('benchmark') == 'ieee39'
+                and (not self.document.study.events or self.document.study.ldf_options.get('gui_classical_event'))):
             self.output.log('INFO', tr('shell.classical_ieee_39_rms_parameters_from_dynamic'))
             if self.model_path is None:
                 self.model_path = self.case_path('ieee39')
@@ -1042,7 +1045,8 @@ class Application(BenchmarkActions, PanelCoordination, ViewActions, StudyActions
             return
         from .case_io import dynamic_directory
         from .native_case import is_native_case
-        if dynamic_directory(self.model) is None and not is_native_case(self.model, self.document.snapshot()):
+        if (dynamic_directory(self.model) is None and not native
+                and not is_native_case(self.model, self.document.snapshot())):
             self.output.log('AVISO', tr('shell.rms_preflight_dynamic_models_and_manifest_json'))
             self.state_text.set(tr('shell.rms_awaiting_dynamic_data'))
             self.rms_recovery_dialog()

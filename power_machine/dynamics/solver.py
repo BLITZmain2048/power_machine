@@ -265,10 +265,13 @@ class DAESolver:
         for dev, block, index, surface in self._state_surfaces:
             if self.in_service[dev.object_id]:
                 modes[id(block.memory), surface.key] = surface.mode(float(state.x[index])-surface.level)
-        self._set_switch_modes(modes)
         if state is self._last_state and self._last_f is not None:
             f = self._last_f
         else:
+            # Read the initial side of expression guards after a restart.
+            # On a continuous accepted step their latest values are available
+            # already, so removing their modes would discard a valid factor.
+            self._set_switch_modes(modes)
             f, _, _ = self._evaluate(state.t, state.x, state.z, state.v)
         for dev, block, index, surface in self._state_surfaces:
             margin = float(state.x[index])-surface.level

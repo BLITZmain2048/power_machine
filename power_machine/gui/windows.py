@@ -4,6 +4,7 @@ from tkinter import ttk
 from .i18n import tr
 from .theme import theme
 from .settings import settings
+from .screen import safe_geometry
 
 class DiagramWindow(tk.Toplevel):
     def __init__(self,app,bus,manager=None):
@@ -11,7 +12,8 @@ class DiagramWindow(tk.Toplevel):
         self.app,self.bus,self.manager=app,bus,manager
         self.title(tr('window.diagram'))
 
-        try:self.geometry((manager.settings if manager else settings).get('diagram_geometry','1200x760'))
+        saved=(manager.settings if manager else settings).get('diagram_geometry','1200x760')
+        try:self.geometry(safe_geometry(saved,'1200x760',widget=self))
         except tk.TclError:self.geometry('1200x760')
         from .network_workspace import NetworkWorkspace
         self.workspace=NetworkWorkspace(self,app)
@@ -76,7 +78,18 @@ class WindowManager:
             return self._dock_book
         self.ensure_network()
         self.window.workspace.documents.select(self.window.workspace.single_line)
+        # On Windows, deiconify restores the native placement and can overwrite
+        # geometry set while the window was minimized.
         self.window.deiconify()
+        try:
+            # Tk reports 1x1 until the initial geometry request has settled.
+            self.window.update_idletasks()
+            if self.window.state() != 'zoomed':
+                current=self.window.geometry()
+                fixed=safe_geometry(current,'1200x760',widget=self.window)
+                if fixed!=current:self.window.geometry(fixed)
+        except tk.TclError:
+            pass
         self.window.lift()
         return self.window.book
     def hide_diagram(self):
@@ -109,6 +122,7 @@ class WindowManager:
     def focus_other(self):
         focused=self.app.focus_get()
         if self.window and focused is not None and focused.winfo_toplevel() is self.window:
+            self.app.deiconify()
             self.app.lift()
             self.app.focus_force()
         else:

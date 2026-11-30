@@ -492,9 +492,12 @@ def shortcircuit(net: Network, bus: str | None = None, fault: str = "3ph", *, sc
 
 
 def rms(net: Network, events: list[dict[str, Any]], *, t_end_s: float, step_s: float, options: RmsOptions | None = None) -> RmsResult:
-    """Run RMS in seconds, using IEEE 39 classical data or explicit dynamic data."""
+    """Run RMS in seconds with native models or an explicit dynamic catalog."""
+    from .dynamics.standard_rms import NativeRMSRunner, has_native_rms
+
     _require_network(net); options = options or RmsOptions()
-    if net._model.get("meta", {}).get("benchmark") == "ieee39":
+    native = has_native_rms(net._model)
+    if not native and net._model.get("meta", {}).get("benchmark") == "ieee39":
         from .benchmarks.ieee39_dynamics import ClassicalSystem, simulate
         data_path = Path(__file__).with_name("cases") / "ieee39" / "dynamic_data.json"; data = json.loads(data_path.read_text(encoding="utf-8-sig"))
         event = "BASE" if not events else "E39-DIN-01" if [row.get("kind") for row in events] == ["short_circuit", "clear_short_circuit"] else None
@@ -502,9 +505,9 @@ def rms(net: Network, events: list[dict[str, Any]], *, t_end_s: float, step_s: f
         run = simulate(ClassicalSystem(net._model, data), event=event, end_s=float(t_end_s), step_s=float(step_s))
         return RmsResult("completed", [], _coverage("completed"), _provenance(net), StudyTable("samples", tuple(asdict(s) for s in run.samples), {"time_s": "s"}), run.report)
     dynamic_dir = net._model.get("_dynamic_dir")
-    if not dynamic_dir:
+    if not native and not dynamic_dir:
         raise MissingStudyDataError("Dynamic data is missing", field="_dynamic_dir", action="Load a case with dynamic/manifest.json")
-    if net._source_dir is None:
+    if not native and net._source_dir is None:
         raise MissingStudyDataError("The dynamic study root is unknown", field="net", action="Load the network from its case directory")
     from .study import (SimEvent, SimOptions, StudyCase, _scenario, _translate_event,
                         default_monitored, element_index, run_loadflow as run_study_loadflow,
@@ -531,23 +534,26 @@ def rms(net: Network, events: list[dict[str, Any]], *, t_end_s: float, step_s: f
         errors = [message["message"] for message in messages if message.get("level") == "error"]
         if errors:
             raise ValueError("\n".join(errors))
-        operating = run_study_loadflow(net._source_dir, study, model)
-        if any(row.get("status") in {"not_converged", "no_convergente"} for row in operating.get("islands", [])):
-            raise ValueError("The RMS operating-point load flow did not converge")
-        point = {
-            "bus_voltages": {row["id"]: row["u_pu"] * complex(math.cos(math.radians(row["angle_deg"])), math.sin(math.radians(row["angle_deg"])))
-                             for row in operating["buses"] if row.get("energized")},
-            "generator_powers": {row["id"]: complex(row["p_mw"], row["q_mvar"])
-                                 for row in operating["gens"] if row.get("p_mw") is not None},
-        }
-        model = _scenario(model, study.scenario)
         index = element_index(model)
         engine_events = [_translate_event(event, index, model["meta"]["s_base_mva"]) for event in study.events]
-        runner = RMSRunner(net._source_dir, events=engine_events, monitored=study.monitored,
-                           tstart=study.options.t_start_s, dt_s=study.options.dt_s, model=model,
-                           operating_point=point, linear_solver=options.linear_solver,
-                           retry_steps=options.retry_steps, min_step_s=options.min_step_s,
-                           max_step_retries=options.max_step_retries)
+        settings = dict(events=engine_events, monitored=study.monitored,
+                        tstart=study.options.t_start_s, dt_s=study.options.dt_s,
+                        linear_solver=options.linear_solver, retry_steps=options.retry_steps,
+                        min_step_s=options.min_step_s, max_step_retries=options.max_step_retries)
+        if native:
+            runner = NativeRMSRunner(model, scenario=study.scenario, **settings)
+        else:
+            operating = run_study_loadflow(net._source_dir, study, model)
+            if any(row.get("status") in {"not_converged", "no_convergente"} for row in operating.get("islands", [])):
+                raise ValueError("The RMS operating-point load flow did not converge")
+            point = {
+                "bus_voltages": {row["id"]: row["u_pu"] * complex(math.cos(math.radians(row["angle_deg"])), math.sin(math.radians(row["angle_deg"])))
+                                 for row in operating["buses"] if row.get("energized")},
+                "generator_powers": {row["id"]: complex(row["p_mw"], row["q_mvar"])
+                                     for row in operating["gens"] if row.get("p_mw") is not None},
+            }
+            runner = RMSRunner(net._source_dir, model=_scenario(model, study.scenario),
+                               operating_point=point, **settings)
         run = runner.run(end_s=study.options.t_end_s, output=destination, output_every=options.output_every)
         run["signals_csv"] = str(destination / "signals.csv")
         run["summary_json"] = str(destination / "summary.json")
@@ -555,7 +561,7 @@ def rms(net: Network, events: list[dict[str, Any]], *, t_end_s: float, step_s: f
             json.dumps(_json_value(run), ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise UnsupportedStudyError("The dynamic model cannot run the requested RMS study", field="events",
-                                    action="Check the dynamic manifest, events, and operating point") from exc
+                                    action="Check the dynamic configuration, events, and operating point") from exc
     signals = Path(run["signals_csv"])
     try:
         with signals.open(encoding="utf-8-sig", newline="") as stream:

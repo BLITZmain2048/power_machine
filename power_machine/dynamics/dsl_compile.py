@@ -172,10 +172,10 @@ class DynamicCatalog:
             curves[name] = points
         return curves
 
-    def compile_frame(self, composite_path: str, *, adapters=None):
+    def compile_frame(self, composite_path: str, *, adapters=None, registry=None):
         """Execute an ElmComp frame using explicit native/network adapters."""
         from .frames import compile_frame
-        return compile_frame(self, composite_path, adapters=adapters)
+        return compile_frame(self, composite_path, adapters=adapters, registry=registry)
 
     def compile_dsl(self, dsl_path: str) -> "CompiledDSL":
         dsl = self.object_at(dsl_path)

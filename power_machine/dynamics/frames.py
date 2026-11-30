@@ -1,5 +1,6 @@
 """Executable, positional reference simulator composite frames (stdlib and numpy)."""
 from dataclasses import dataclass
+import math
 import numpy as np
 
 from .dsl_compile import DSLCompileError, _path
@@ -7,6 +8,65 @@ from .dsl_compile import DSLCompileError, _path
 
 class FrameError(DSLCompileError):
     pass
+
+
+class FrameInitializationError(FrameError):
+    def __init__(self, message, *, residual=None):
+        super().__init__(message)
+        self.residual = residual
+
+
+@dataclass(frozen=True)
+class FrameDiagnostic:
+    code: str
+    composite: str
+    slot: str
+    element: str | None
+    port: str
+    wire: str | None = None
+
+
+@dataclass(frozen=True)
+class AdapterContext:
+    catalog: object
+    composite: str
+    slot: str
+    object_row: dict
+
+    @property
+    def path(self):
+        return self.object_row['relative_path']
+
+    def standard_control(self, model, parameters=None, **options):
+        """Construct an explicitly selected core from the native control registry."""
+        from .native_registry import STANDARD_CONTROL_MODELS
+
+        try:
+            factory = STANDARD_CONTROL_MODELS[model]
+        except KeyError as exc:
+            raise FrameError(f'Unknown standard control {model!r} at {self.path}') from exc
+        return factory(self.object_row['object_id'], self.path, parameters, **options)
+
+
+class FrameAdapterRegistry:
+    """Explicit, per-caller factories keyed by the exported object class."""
+
+    def __init__(self):
+        self._factories = {}
+
+    def register(self, kind, factory):
+        if kind in self._factories:
+            raise ValueError(f'Frame adapter already registered for {kind}')
+        if not callable(factory):
+            raise TypeError('Frame adapter factory must be callable')
+        self._factories[kind] = factory
+
+    def create(self, context):
+        factory = self._factories.get(context.object_row['class'])
+        block = factory(context) if factory is not None else None
+        if block is not None and not isinstance(block, NativeBlock):
+            raise FrameError(f'Invalid frame adapter for {context.path}')
+        return block
 
 
 def port_groups(value):
@@ -41,12 +101,21 @@ class NativeBlock:
     start: object
     partial: object = None
     accept: object = None
+    optional_inputs: tuple = ()
+    next_event: object = None
+    initialized_inputs: tuple = ()
 
     def evaluate(self, t, x, u):
         return self.run(t, x, u)
 
     def initialize(self, known):
         return self.start(known)
+
+    @classmethod
+    def standard(cls, core):
+        """Adapt a continuous standard core with its declared signal names."""
+        return cls(core.ir.inputs, core.ir.outputs, core.n_states, core.evaluate,
+                   core.initialize, accept=core.accept_step, next_event=core.next_event_time)
 
     @classmethod
     def pss2b(cls, core):
@@ -116,14 +185,32 @@ class NetworkBlock(NativeBlock):
         'StaFrqmea': ((), ('f',)),
     }
 
-    def __init__(self, kind, read, load_flow):
-        inputs, outputs = self.PORTS[kind]
+    def __init__(self, kind, read, load_flow, *, ports=None, optional_inputs=None):
+        inputs, outputs = self.PORTS[kind] if ports is None else ports
         self.read = read
-        self.load_flow = dict(load_flow)
+        self.load_flow = load_flow if callable(load_flow) else dict(load_flow)
+
+        def start(known):
+            values = self.load_flow() if callable(self.load_flow) else self.load_flow
+            return np.empty(0), values
+
         super().__init__(inputs, outputs, 0,
                          lambda t, x, u: (dict(read(t)), np.empty(0)),
-                         lambda k: (np.empty(0), self.load_flow),
-                         lambda t, x, u: dict(read(t)))
+                         start, lambda t, x, u: dict(read(t)),
+                         optional_inputs=inputs if optional_inputs is None else optional_inputs)
+
+
+def _initialized_dsl_inputs(compiled):
+    own = {stmt.target for stmt in compiled.ir.initializers} & set(compiled.ir.inputs)
+    declared = {node.relative_path: (_initialized_dsl_inputs(node.subgraph) if node.subgraph
+                else {stmt.target for stmt in node.ir.initializers})
+                for node in compiled.nodes if node.ir}
+    nodes = {node.relative_path: node for node in compiled.nodes}
+    for wire in compiled.wires:
+        if wire.source == compiled.type_path and wire.target in declared:
+            if nodes[wire.target].inputs[wire.target_port] in declared[wire.target]:
+                own.add(compiled.ir.inputs[wire.source_port])
+    return own
 
 
 class DSLBlock:
@@ -131,12 +218,26 @@ class DSLBlock:
         self.block = compiled
         self.inputs, self.outputs = compiled.ir.inputs, compiled.ir.outputs
         self.n_states = compiled.n_states
+        self.initialized_inputs = _initialized_dsl_inputs(compiled)
+        self.optional_inputs = ()
 
     def partial(self, t, x, u):
-        b = self.block
-        scope = {**b.parameters, **b.initial_constants, **u, **dict(zip(b.state_names, x))}
-        local = {n.relative_path: {} for n in b.nodes}
+        return self._partial(self.block, t, x, u)
+
+    @staticmethod
+    def _partial(b, t, x, u):
+        state = dict(zip(b.state_names, x))
+        scope = {**b.parameters, **b.initial_constants, **state, **u}
+        b._clear_initial_algebraic(b.ir, scope)
+        local = {n.relative_path: b._node_scope(n, state, {}) if n.ir else {} for n in b.nodes}
         by_path = {n.relative_path:n for n in b.nodes}
+        incoming_by_node, aliases, _, _, _ = b._plan()
+        for wire in incoming_by_node.get(b.type_path, ()):
+            scope.pop(b.ir.outputs[wire.target_port], None)
+        for node in b.nodes:
+            if node.subgraph:
+                for name in node.outputs:
+                    local[node.relative_path].pop(name, None)
         tags = {}
         def equations(ir, values):
             for stmt in ir.algebraic:
@@ -159,30 +260,26 @@ class DSLBlock:
                 dst, dn = port(wire.target, wire.target_port, False)
                 if sn in src and dn not in dst:
                     dst[dn] = wire.sign*src[sn]
+            for tag, (path, index) in aliases:
+                src, name = port(path, index, True)
+                if name in src:
+                    tags[tag] = src[name]
             for node in b.nodes:
                 v = local[node.relative_path]
                 if node.ir:
-                    for name, binding in (*zip(node.ir.parameters,node.parameter_bindings), *node.limit_bindings):
-                        if name not in v:
-                            try:
-                                from .dsl_expr import parse_expression
-                                v[name] = b._eval(parse_expression(binding),scope,t)
-                            except KeyError:
-                                pass
-                    for name, binding in zip(node.ir.states,node.state_bindings):
-                        if binding in scope:
-                            v[name] = scope[binding]
-                    v.update({k:val for k,val in b._node_initial.get(node.relative_path,{}).items() if k not in v})
                     if node.subgraph:
                         child = b._child(node)
-                        child.parameters.update({n:v[n] for n in node.ir.parameters if n in v})
+                        if not child.parameters:
+                            child.parameters = {n: v[n] for n in (*node.ir.parameters,
+                                                *(name for name, _ in node.limit_bindings))}
                         if all(n in v for n in child.state_names):
-                            v.update(DSLBlock(child).partial(t,np.array([v[n] for n in child.state_names]),
-                                                            {n:v[n] for n in child.ir.inputs if n in v}))
+                            child_x = np.array([v[n] for n in child.state_names])
+                            child_u = {n: v[n] for n in child.ir.inputs if n in v}
+                            v.update(DSLBlock._partial(child, t, child_x, child_u))
                     else:
                         equations(node.ir,v)
                 else:
-                    incoming = [w for w in b.wires if w.target == node.relative_path]
+                    incoming = incoming_by_node.get(node.relative_path, ())
                     terms = {w.target_port:v[f'in{w.target_port}'] for w in incoming if f'in{w.target_port}' in v}
                     if node.kind == 'BlkFrom' and node.signal in tags:
                         v['out'] = tags[node.signal]
@@ -199,15 +296,13 @@ class DSLBlock:
                             v['out'] = terms[1 if (terms[0]>.5) != node.switch_invert else 2]
             if count == len(scope)+sum(map(len,local.values()))+len(tags):
                 break
-        return {n: scope[n] for n in self.outputs if n in scope}
+        return {n: scope[n] for n in b.ir.outputs if n in scope}
 
     def evaluate(self, t, x, u):
         return self.block.evaluate(t, x, u)
 
     def initialize(self, known):
         x, _ = self.block.initialize(known, _partial=True)
-        if not np.isfinite(x).all():
-            raise KeyError('unresolved states')
         return x, self.block.initial_scope
 
 
@@ -217,10 +312,14 @@ class Frame:
         self.blocks = {}
         self.links = []
         self.bindings = []
+        self.diagnostics = []
         self.inputs = ()
         self.outputs = ()
         self.root = ''
         self._slices = {}
+        self._initial_input_ports = set()
+        self._initial_inputs = {}
+        self.initial_residual = None
 
     @property
     def n_states(self):
@@ -236,6 +335,13 @@ class Frame:
             if dst in drivers and drivers[dst] != src:
                 raise FrameError(f'Multiple signal drivers for {dst}: {drivers[dst]}, {src}')
             drivers[dst] = src
+        self._driven_ports = frozenset(drivers)
+        self._required_inputs = {key: frozenset(block.inputs) - set(block.optional_inputs)
+                                 for key, block in self.blocks.items()}
+        self._live_outputs = {key: tuple(src for src in dict.fromkeys(drivers.values())
+                                        if src[0] == key and src[1] == 'out')
+                              for key in self.blocks}
+        self._partial_order = sorted(self.blocks, key=lambda key: isinstance(self.blocks[key], DSLBlock))
 
     def _propagate(self, values, backward=False):
         changed = False
@@ -243,7 +349,9 @@ class Frame:
             for a, b in ((src, dst), (dst, src)) if backward else ((src, dst),):
                 if a in values:
                     if b in values:
-                        if not np.isclose(values[a], values[b], rtol=1e-9, atol=1e-10):
+                        first, second = values[a], values[b]
+                        if not (math.isfinite(first) and math.isfinite(second)
+                                and abs(first-second) <= 1e-10+1e-9*abs(second)):
                             raise FrameError(f'Inconsistent initial signals {a} and {b}')
                     else:
                         values[b] = values[a]
@@ -254,19 +362,16 @@ class Frame:
         x = np.asarray(x, dtype=float)
         if x.shape != (self.n_states,) or not np.isfinite(x).all():
             raise FrameError('Invalid frame state vector')
-        values = {(self.root, 'in', n): float(v) for n, v in inputs.items()}
+        values = {**self._initial_inputs, **{(self.root, 'in', n): float(v) for n, v in inputs.items()}}
         done = set()
         dx = np.zeros(self.n_states)
         for _ in range(2*(len(self.links)+len(self.blocks)+1)):
             changed = self._propagate(values)
             for key, b in self.blocks.items():
+                if key in done:
+                    continue
                 u = {n: values[key, 'in', n] for n in b.inputs if (key, 'in', n) in values}
-                part = b.partial(t_s, x[self._slices[key]], u) if b.partial else {}
-                for n, v in part.items():
-                    if (key, 'out', n) not in values:
-                        values[key, 'out', n] = float(v)
-                        changed = True
-                if key not in done and (isinstance(b, NetworkBlock) or set(b.inputs) <= u.keys()):
+                if isinstance(b, NetworkBlock) or self._required_inputs[key] <= u.keys():
                     try:
                         out, d = b.evaluate(t_s, x[self._slices[key]], u)
                     except KeyError as exc:
@@ -275,15 +380,35 @@ class Frame:
                         raise FrameError(f'Invalid derivative vector in {key}')
                     dx[self._slices[key]] = d
                     for n, v in out.items():
-                        values[key, 'out', n] = float(v)
+                        if n in b.outputs:
+                            values[key, 'out', n] = float(v)
                     done.add(key)
                     changed = True
+            if changed:
+                continue
+            # Exhaust full evaluations before expanding partial DSL graphs. A
+            # single ready observation (such as machine speed) can close a loop.
+            for key in self._partial_order:
+                b = self.blocks[key]
+                if key in done or not b.partial:
+                    continue
+                pending = [src for src in self._live_outputs[key] if src not in values]
+                if not pending:
+                    continue
+                u = {n: values[key, 'in', n] for n in b.inputs if (key, 'in', n) in values}
+                out = b.partial(t_s, x[self._slices[key]], u)
+                for src in pending:
+                    if src[2] in out:
+                        values[src] = float(out[src[2]])
+                        changed = True
+                if changed:
+                    break
             if not changed:
                 break
         missing = [(k, n) for k, b in self.blocks.items() for n in b.inputs if (k, 'in', n) not in values]
         absent = [n for n in self.outputs if (self.root, 'out', n) not in values]
-        required_missing = [(k,n) for k,n in missing if not isinstance(self.blocks[k], NetworkBlock)
-                            or any(dst == (k,'in',n) for _,dst in self.links)]
+        required_missing = [(k,n) for k,n in missing if n not in self.blocks[k].optional_inputs
+                            or (k, 'in', n) in self._driven_ports]
         if len(done) != len(self.blocks) or absent or required_missing:
             raise FrameError(f'Algebraic loop or unconnected frame input: {missing}, outputs {absent}')
         self.last_signals = values
@@ -291,39 +416,69 @@ class Frame:
 
     def initialize(self, known, *, tolerance=1e-8):
         """Propagate LF outputs backwards, then solve declared inc equations."""
+        if not np.isfinite(tolerance) or tolerance < 0:
+            raise ValueError('Invalid frame initialization tolerance')
+        self.initial_residual = None
+        self._initial_inputs = {}
         values = dict(known)  # keys are (instance path, in/out, port)
+        constraints = dict(values)
         states = {}
+        order = sorted(self.blocks, key=lambda key: isinstance(self.blocks[key], DSLBlock))
         for _ in range(2*(len(self.links)+len(self.blocks)+1)):
             changed = self._propagate(values, backward=True)
-            for key, b in self.blocks.items():
+            for key in order:
+                b = self.blocks[key]
                 local = {n: values[key, side, n] for side, ports in (('in', b.inputs), ('out', b.outputs))
                          for n in ports if (key, side, n) in values}
                 try:
                     state, inferred = b.initialize(local)
                 except KeyError:
                     continue
-                states[key] = state
-                if isinstance(b, NativeBlock) and not isinstance(b, NetworkBlock) and set(b.inputs) <= local.keys():
+                ready = np.isfinite(state).all()
+                if ready:
+                    states[key] = state
+                if (ready and isinstance(b, NativeBlock) and not isinstance(b, NetworkBlock)
+                        and set(b.inputs) <= local.keys()):
                     out, _ = b.evaluate(0., state, {n: local[n] for n in b.inputs})
                     inferred = {**out, **inferred}
                 for side, ports in (('in', b.inputs), ('out', b.outputs)):
                     for n in ports:
-                        if n in inferred and (key, side, n) not in values:
-                            values[key, side, n] = inferred[n]
+                        signal = key, side, n
+                        if n in inferred and signal not in values:
+                            values[signal] = inferred[n]
+                            if isinstance(b, NativeBlock):
+                                constraints[signal] = inferred[n]
                             changed = True
+                if changed:
+                    self._propagate(values, backward=True)
             if not changed:
                 break
         missing = set(self.blocks)-states.keys()
         if missing:
             raise FrameError(f'Backward initialization unresolved for {sorted(missing)}')
+        unresolved = self._initial_input_ports - values.keys()
+        if unresolved:
+            raise FrameError(f'DSL input initializers unresolved for {sorted(unresolved)}')
         x = np.concatenate([np.asarray(states[k]) for k in self.blocks]) if states else np.empty(0)
         u = {n: values[self.root, 'in', n] for n in self.inputs if (self.root, 'in', n) in values}
-        _, dx = self.evaluate(0., x, u)
-        for key, v in values.items():
-            if key in self.last_signals and not np.isclose(v, self.last_signals[key], atol=tolerance, rtol=0):
-                raise FrameError(f'Load-flow constraint not satisfied: {key}')
-        if dx.size and np.max(abs(dx)) > tolerance:
-            raise FrameError(f'Frame initialization is not at equilibrium: {np.max(abs(dx)):.6g}')
+        self._initial_inputs = {port: values[port] for port in self._initial_input_ports}
+        try:
+            _, dx = self.evaluate(0., x, u)
+            residual = float(np.max(abs(dx), initial=0.))
+            if residual > tolerance:
+                raise FrameInitializationError(f'Frame initialization is not at equilibrium: {residual:.6g}',
+                                               residual=residual)
+            for key, v in constraints.items():
+                if key not in self.last_signals and key in known:
+                    raise FrameInitializationError(f'Load-flow constraint has no evaluated port: {key}',
+                                                   residual=residual)
+                if key in self.last_signals and not np.isclose(v, self.last_signals[key], atol=tolerance, rtol=0):
+                    raise FrameInitializationError(f'Load-flow constraint not satisfied: {key}',
+                                                   residual=residual)
+        except Exception:
+            self._initial_inputs = {}
+            raise
+        self.initial_residual = residual
         return x, u
 
     def commands(self):
@@ -332,26 +487,47 @@ class Frame:
 
     def accept_step(self, t, x, inputs):
         self.evaluate(t, x, inputs)
+        changed = False
         for key, b in self.blocks.items():
             u = {n: self.last_signals[key, 'in', n] for n in b.inputs if (key, 'in', n) in self.last_signals}
             if isinstance(b, DSLBlock):
                 b.block.accept_step(t, x[self._slices[key]], u)
             elif b.accept:
-                b.accept(t, x[self._slices[key]], u)
+                changed |= b.accept(t, x[self._slices[key]], u) is True
+        return changed
+
+    def next_event_time(self, after_s):
+        times = []
+        for block in self.blocks.values():
+            callback = block.block.next_event_time if isinstance(block, DSLBlock) else block.next_event
+            if callback is not None:
+                time_s = callback(after_s)
+                if time_s is not None and time_s > after_s:
+                    times.append(time_s)
+        return min(times, default=None)
 
 
-def compile_frame(catalog, composite_path, *, adapters=None):
+def compile_frame(catalog, composite_path, *, adapters=None, registry=None):
     """Compile ElmComp by positional pblk/pelm, preserving holes and aliases.
 
-    adapters maps physical instance paths to NativeBlock or NetworkBlock.
-    No vendor DLL is inferred from a name or substituted with a generic core.
+    Exact instance adapters take precedence over registry factories by class.
     """
     adapters = adapters or {}
     result = Frame()
     result.root = composite_path
+    interfaces = {}
+
+    def block_ports(key, side):
+        if key in interfaces:
+            return interfaces[key][side]
+        b = result.blocks[key]
+        return b.inputs if side == 'in' else b.outputs
+
     def walk(path, stack):
         if path in stack:
             raise FrameError(f'Recursive ElmComp: {stack + (path,)}')
+        if path in interfaces:
+            return
         comp = catalog.object_at(path)
         a = catalog.attrs(comp)
         if comp['class'] != 'ElmComp':
@@ -359,6 +535,7 @@ def compile_frame(catalog, composite_path, *, adapters=None):
         typ = catalog.object_at(_path(a.get('typ_id')))
         ta = catalog.attrs(typ)
         frame = typ['relative_path']
+        interfaces[path] = {'in': names(ta.get('sInput')), 'out': names(ta.get('sOutput'))}
         children = catalog.children.get(typ['object_id'], ())
         slots = {r['relative_path']: r for r in children if r['class'] == 'BlkSlot'}
         pblk, pelm = a.get('pblk', []), a.get('pelm', [])
@@ -385,19 +562,18 @@ def compile_frame(catalog, composite_path, *, adapters=None):
             if obj['class'] == 'ElmComp':
                 walk(ep, stack+(path,))
             elif ep not in result.blocks:
-                if ep in adapters:
-                    result.blocks[ep] = adapters[ep]
+                adapter = adapters.get(ep)
+                if adapter is None and registry is not None:
+                    adapter = registry.create(AdapterContext(catalog, path, sp, obj))
+                if adapter is not None:
+                    result.blocks[ep] = adapter
                 elif obj['class'] == 'ElmDsl':
                     result.blocks[ep] = DSLBlock(catalog.compile_dsl(ep))
                 else:
                     raise FrameError(f'Explicit network/native adapter required: {ep}')
-            if ep in result.blocks:
-                block = result.blocks[ep]
-                fields = catalog.attrs(row)
-                for field, actual in (('sInput', block.inputs), ('sOutput', block.outputs)):
-                    missing = set(names(fields.get(field))) - set(actual)
-                    if missing:
-                        raise FrameError(f'Slot ports absent in {ep}: {sorted(missing)}')
+            for port in dict.fromkeys(names(catalog.attrs(row).get('sInput'))):
+                if port not in block_ports(ep, 'in'):
+                    result.diagnostics.append(FrameDiagnostic('unused_slot_input', path, sp, ep, port))
         # Input macros are context aliases, not empty DSL definitions.
         for row in children:
             if row['class'] != 'BlkRef':
@@ -413,6 +589,7 @@ def compile_frame(catalog, composite_path, *, adapters=None):
                 raise FrameError(f'Input macro context binding missing: {row["relative_path"]}')
             key = path+'::'+row['relative_path']
             endpoints[row['relative_path']] = (key, fa)
+            interfaces[key] = {'in': (), 'out': ports}
             for formal, actual in zip(ports, binding):
                 if actual not in names(ta.get('sInput')):
                     raise FrameError(f'Unknown Input context port {actual}')
@@ -425,31 +602,79 @@ def compile_frame(catalog, composite_path, *, adapters=None):
             icon, index = attrs['icon'+suffix], attrs['inod'+suffix]
             if icon not in (1, 2) or isinstance(index, bool) or int(index) != index or index < 0:
                 raise FrameError(f'Invalid BlkSig icon/inod at {node}')
-            if key is None:
-                raise FrameError(f'Connected null pelm slot: {node}')
-            groups = port_groups(fields.get('sInput' if icon == 1 else 'sOutput'))
+            side = 'in' if icon == 1 else 'out'
+            groups = port_groups(fields.get('sInput' if side == 'in' else 'sOutput'))
+            if not groups and key is not None and node in slots:
+        # Reference exports leave BlkSlot lists blank for slots with untyped ports.
+                # The wire carries its resolved names, including group order.
+                hint = names(attrs.get('Get'+suffix.capitalize()+'SigName()'))
+                if hint and set(hint) <= set(block_ports(key, side)):
+                    return node, key, side, hint
             if index >= len(groups):
+                if key is None:
+                    raise FrameError(f'Connected null pelm slot: {node}')
                 raise FrameError(f'Port group out of range at {node}: {index}')
-            return [(key, 'in' if icon == 1 else 'out', n) for n in groups[int(index)]]
+            return node, key, side, groups[int(index)]
+
+        def is_source(endpoint):
+            node, _, side, _ = endpoint
+            return (side == 'in') if node == frame else (side == 'out')
+
         for row in children:
             if row['class'] != 'BlkSig':
                 continue
             attrs = catalog.attrs(row)
             if attrs.get('indep') == 1 and attrs.get('inodfrom') == attrs.get('inodto') == -1:
                 continue
+            wire = row['relative_path']
+            if attrs.get('indep') == 1 and attrs.get('inodfrom') == -1 and not _path(attrs.get('pnodfrom')):
+                node, key, _, ports = endpoint(attrs, 'to')
+                for port in ports:
+                    result.diagnostics.append(FrameDiagnostic('unwired_segment', path, node, key, port, wire))
+                continue
             src, dst = endpoint(attrs, 'from'), endpoint(attrs, 'to')
-            if len(src) != len(dst):
-                raise FrameError(f'Grouped port width mismatch: {row["relative_path"]}')
-            def is_source(port):
-                key, side, _ = port
-                return (side == 'in') if key == path else (side == 'out')
-            if not is_source(src[0]) and is_source(dst[0]):
+            if not is_source(src) and is_source(dst):
                 src, dst = dst, src
-            if not is_source(src[0]) or is_source(dst[0]):
-                raise FrameError(f'BlkSig must join a source and sink: {row["relative_path"]}')
-            result.links.extend(zip(src, dst))
-        return names(ta.get('sInput')), names(ta.get('sOutput'))
-    result.inputs, result.outputs = walk(composite_path, ())
+            if not is_source(src) or is_source(dst):
+                raise FrameError(f'BlkSig must join a source and sink: {wire}')
+            ss, sk, sx, snames = src
+            ds, dk, dx, dnames = dst
+            if len(snames) != len(dnames):
+                raise FrameError(f'Grouped port width mismatch: {wire}')
+            for sn, dn in zip(snames, dnames):
+                if dk is None or dn not in block_ports(dk, dx):
+                    result.diagnostics.append(FrameDiagnostic('unconsumed_wire', path, ds, dk, dn, wire))
+                    continue
+                if sk is None:
+                    block = result.blocks.get(dk)
+                    if block is not None and dn in block.initialized_inputs:
+                        result.diagnostics.append(FrameDiagnostic('unbound_slot_initializer', path, ss, dk, dn, wire))
+                        continue
+                    raise FrameError(f'Connected null pelm slot: {ss} provides {sn} to {dk}:{dn} via {wire}')
+                if sn not in block_ports(sk, sx):
+                    raise FrameError(f'Missing producer {sk}:{sn} for {dk}:{dn} via {wire}')
+                result.links.append(((sk, sx, sn), (dk, dx, dn)))
+
+    walk(composite_path, ())
+    result.inputs = interfaces[composite_path]['in']
+    result.outputs = interfaces[composite_path]['out']
     result._allocate()
+    driven = {dst for _, dst in result.links}
+    external = {(composite_path, 'in', n) for n in result.inputs}
+    for path, block in result.blocks.items():
+        for n in block.inputs:
+            port = path, 'in', n
+            if port in driven or n in block.optional_inputs:
+                continue
+            if n in block.initialized_inputs:
+                result._initial_input_ports.add(port)
+            else:
+                raise FrameError(f'Missing producer for required input {path}:{n}')
+    for src, _ in result.links:
+        if src[0] in interfaces and src not in driven and src not in external:
+            raise FrameError(f'Missing producer for composite signal {src}')
+    for n in result.outputs:
+        if (composite_path, 'out', n) not in driven:
+            raise FrameError(f'Missing producer for frame output {composite_path}:{n}')
     return result
 

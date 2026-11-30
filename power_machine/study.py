@@ -26,7 +26,7 @@ from .resources import dynamic_catalog_root, reference_tables_root, writable_roo
 STUDY_SCHEMA = "power_machine-study-v1"
 REFERENCE_CASES = CASES
 EVENT_KINDS = ("short_circuit", "clear_short_circuit", "switch_element",
-               "switch", "load_step", "gen_trip")
+               "switch", "load_step", "bus_load_step", "gen_trip")
 _GROUPS = ("buses", "branches", "branches3", "switches", "gens", "loads", "shunts", "controllers")
 _TRIP_DOMAIN = 'Desconexión de generador fuera del dominio validado contra la referencia externa.'
 
@@ -250,6 +250,13 @@ def _translate_event(event, index, s_base_mva):
             raise ValueError("Objetivo o acción de maniobra inválidos")
         prefix = "switch_" if event.kind == "switch" else "element_switch_"
         return Event(event.time_s, prefix+params["action"], event.target_id)
+    if event.kind == "bus_load_step":
+        if cls != "ElmTerm" or not params or params.keys() - {"dp_mw", "dq_mvar"}:
+            raise ValueError("El escalón absoluto requiere una barra y dp_mw o dq_mvar")
+        values = float(params.get("dp_mw", 0.0)), float(params.get("dq_mvar", 0.0))
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("Los incrementos de carga en MW y Mvar deben ser finitos")
+        return Event(event.time_s, "bus_load_step", event.target_id, values)
     if cls != "ElmLod":
         raise ValueError("El escalón requiere una carga ElmLod")
     dp, dq = float(params["dp_pct"]), float(params["dq_pct"])
@@ -259,10 +266,13 @@ def _translate_event(event, index, s_base_mva):
 
 
 def validate_study(root, study, model=None) -> list[dict]:
+    from .dynamics.standard_rms import has_native_rms, native_loadflow_settings
+
     messages = []
     def add(level, message):
         messages.append({"level": level, "message": str(message)})
     model = load_model(root) if model is None else model
+    native = has_native_rms(model)
     try:
         opts = study.options
         if not all(math.isfinite(v) for v in (opts.t_start_s, opts.t_end_s, opts.dt_s)):
@@ -292,7 +302,8 @@ def validate_study(root, study, model=None) -> list[dict]:
             raise ValueError('Tolerancia LF inválida')
         if type(iterations) is not int or iterations < 1:
             raise ValueError('El máximo de iteraciones LF debe ser un entero positivo')
-        operational = _scenario(model, study.scenario)
+        changes = native_loadflow_settings(model, study.scenario)[0] if native else study.scenario
+        operational = _scenario(model, changes)
         topology = build_topology(operational)
     except (ValueError, TypeError, KeyError) as exc:
         add("error", exc)
@@ -312,7 +323,7 @@ def validate_study(root, study, model=None) -> list[dict]:
     reference_faults = set()
     switches = {s['id']: s for s in operational['switches']}
     shared_generators = set()
-    if any(e.kind == 'gen_trip' for e in study.events):
+    if not native and any(e.kind == 'gen_trip' for e in study.events):
         from .dynamics.converters import converter_bindings
         from .dynamics.schema import read_dynamic_export
         shared_generators = set(converter_bindings(
@@ -344,6 +355,8 @@ def validate_study(root, study, model=None) -> list[dict]:
                 if p+dp < 0 or q+dq < 0:
                     raise ValueError('Los escalones acumulados no pueden producir consumo negativo')
                 load_factors[event.target_id] = (p+dp, q+dq)
+            elif event.kind == 'bus_load_step' and not native:
+                raise ValueError('El escalón absoluto requiere un modelo RMS nativo')
             elif event.kind == 'gen_trip':
                 if event.target_id in shared_generators:
                     raise ValueError('Desconexión de unidades que comparten dispositivo y PPC no soportada')
@@ -376,8 +389,13 @@ def validate_study(root, study, model=None) -> list[dict]:
 
 
 def run_loadflow(root, study, model=None) -> dict:
+    from .dynamics.standard_rms import has_native_rms, native_loadflow_settings
+
     model = load_model(root) if model is None else model
-    result = _run_loadflow(model, study.scenario, {"q_limits": True, **study.ldf_options})
+    changes, options = study.scenario, {"q_limits": True, **study.ldf_options}
+    if has_native_rms(model):
+        changes, options = native_loadflow_settings(model, changes, study.ldf_options)
+    result = _run_loadflow(model, changes, options)
     index = element_index(model)
     for bus in result['buses']:
         bus['un_kv'] = float(index[bus['id']]['un_kv'])
@@ -426,21 +444,28 @@ class Simulation:
             errors = [m['message'] for m in self._messages if m['level'] == 'error']
             if errors:
                 raise ValueError('\n'.join(errors))
-            point = None
-            if self.study.scenario or self._model is not None:
-                lf = run_loadflow(self.root, self.study, model)
-                if any(i['status'] == 'no_convergente' for i in lf['islands']):
-                    raise ValueError('El LF del escenario no converge')
-                point = {'bus_voltages': {b['id']: b['u_pu']*cmath.exp(1j*math.radians(b['angle_deg']))
-                                          for b in lf['buses'] if b['energized']},
-                         'generator_powers': {g['id']: complex(g['p_mw'], g['q_mvar'])
-                                              for g in lf['gens'] if g['p_mw'] is not None}}
-                model = _scenario(model, self.study.scenario)
+            from .dynamics.standard_rms import NativeRMSRunner, has_native_rms
+
             index = element_index(model)
             events = [_translate_event(e, index, model['meta']['s_base_mva']) for e in self.study.events]
-            self._runner = RMSRunner(self.root, events=events, monitored=self.study.monitored,
-                                     tstart=self.study.options.t_start_s, dt_s=self.study.options.dt_s,
-                                     model=model, operating_point=point)
+            timing = dict(tstart=self.study.options.t_start_s, dt_s=self.study.options.dt_s)
+            if has_native_rms(model):
+                self._runner = NativeRMSRunner(model, events=events, monitored=self.study.monitored or None,
+                                               scenario=self.study.scenario,
+                                               loadflow_options=self.study.ldf_options, **timing)
+            else:
+                point = None
+                if self.study.scenario or self._model is not None:
+                    lf = run_loadflow(self.root, self.study, model)
+                    if any(i['status'] == 'no_convergente' for i in lf['islands']):
+                        raise ValueError('El LF del escenario no converge')
+                    point = {'bus_voltages': {b['id']: b['u_pu']*cmath.exp(1j*math.radians(b['angle_deg']))
+                                              for b in lf['buses'] if b['energized']},
+                             'generator_powers': {g['id']: complex(g['p_mw'], g['q_mvar'])
+                                                  for g in lf['gens'] if g['p_mw'] is not None}}
+                    model = _scenario(model, self.study.scenario)
+                self._runner = RMSRunner(self.root, events=events, monitored=self.study.monitored,
+                                         model=model, operating_point=point, **timing)
         runner = self._runner
         warnings = [m['message'] for m in self._messages if m['level'] == 'aviso'] + list(runner.override_warnings)
         return {'n_states': int(runner.state.x.size), 'n_nodes': len(runner.network.node_ids),

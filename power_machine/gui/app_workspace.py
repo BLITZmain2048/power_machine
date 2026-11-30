@@ -108,13 +108,15 @@ class WorkspaceActions:
         return self.settings.path
 
     def restore_window(self):
+        from .screen import safe_geometry
+
         self.window_preferences = self.settings.get('panel_options', {}).get('workspace_v3', {})
         try:
             self.state('normal')
             geometry = self.settings.get('main_geometry', '1400x850')
             if geometry == '1400x850':
                 geometry = f'{max(1000,min(1400,self.winfo_screenwidth()))}x{max(600,min(850,self.winfo_screenheight()-80))}'
-            self.geometry(geometry)
+            self.geometry(safe_geometry(geometry, '1400x850', widget=self))
         except tk.TclError:
             self.geometry('1400x850')
 

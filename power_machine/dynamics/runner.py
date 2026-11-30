@@ -393,6 +393,18 @@ class RMSRunner:
         else:
             raise _coded_error(ValueError, 'invalid_runner_data', f'Unsupported event type: {event.kind}')
 
+    def _network_control_due(self, time_s):
+        return False
+
+    def _apply_network_controls(self, state):
+        return state, []
+
+    def _allow_pre_event_shortcut(self, state):
+        return True
+
+    def _sample_load_frequency(self, state, *, restart=False):
+        """Sample the accepted voltage for optional native load filters."""
+
     def _signals(self, state: DAEState, previous: DAEState | None) -> dict[str, float]:
         result = {"time|b:tnow|s": state.t}
         bus_v = self.network.bus_voltages(state.v)
@@ -452,7 +464,7 @@ class RMSRunner:
                         for var, unit in (('P', 'MW'), ('Q', 'Mvar'))]
                 if any(key in self.monitored for key in keys):
                     s = (0j if dev.object_id in self.network.deenergized_device_ids else
-                         dev.consumed_power_mva(bus_v[dev.bus_id]))
+                         dev.power_at_state(bus_v[dev.bus_id], state.x[xs]))
                     for key, value in zip(keys, (s.real, s.imag)):
                         if key in self.monitored:
                             result[key] = float(value)
@@ -544,7 +556,7 @@ class RMSRunner:
                     continue
                 if isinstance(dev, RMSLoad):
                     s = (0j if dev.object_id in self.network.deenergized_device_ids else
-                         dev.consumed_power_mva(bus_v[dev.bus_id]))
+                         dev.power_at_state(bus_v[dev.bus_id], state.x[xs]))
                     loads.append({'bus': dev.bus_id, 'p_mw': s.real, 'q_mvar': s.imag})
                 elif isinstance(dev, MultiportPlant):
                     currents = dev._currents(state.x[xs], state.z[zs], self.solver._ports(dev, state.v))
@@ -610,6 +622,7 @@ class RMSRunner:
         self._frequency_history = PublishedFrequencyHistory(
             f_nom_hz=float(self.model['meta']['f_nom_hz']))
         self._accept_frequency(state, restart=True)
+        self._sample_load_frequency(state, restart=True)
         post_event_steps = PostEventSteps(self.solver.step_s)
         startup_f, startup_g, startup_kcl = self.solver._evaluate(
             state.t, state.x, state.z, state.v)
@@ -676,7 +689,8 @@ class RMSRunner:
                         write_row(template)
                         sample_count += 1
                 if integration_method == "trapezoidal":
-                    if (events and (self._next_control_event(state.t) is None or
+                    if (events and self._allow_pre_event_shortcut(state)
+                            and (self._next_control_event(state.t) is None or
                                     self._next_control_event(state.t) > events[0].time_s)
                             and max(abs(startup_f), default=0.0) < 1e-8):
                         pre_derivative, _, _ = self.solver._evaluate(
@@ -701,8 +715,9 @@ class RMSRunner:
                             break
                         at_event = (position < len(events)
                                     and abs(events[position].time_s-state.t) < 1e-12)
+                        control_due = not at_event and self._network_control_due(state.t)
                         if (steps % output_every == 0 or at_event
-                                or state.t >= final_s-1e-12 or previous is None):
+                                or control_due or state.t >= final_s-1e-12 or previous is None):
                             row = first if sample_count == 0 else self._signals(state, previous)
                             write_row({key: row.get(key, 0.0) for key in fields})
                             sample_count += 1
@@ -720,6 +735,7 @@ class RMSRunner:
                                 state, _ = self.solver.solve_algebraic(state)
                             self.solver.restart_discrete()
                             self._accept_frequency(state, restart=True)
+                            self._sample_load_frequency(state, restart=True)
                             if self.ref_post_event_steps:
                                 post_event_steps.restart()
                             discontinuities.append({"time_s": at, "before_index": sample_count-1,
@@ -727,6 +743,19 @@ class RMSRunner:
                                                     "deenergized_bus_ids": sorted(self.network.deenergized_bus_ids)})
                             previous = None
                             continue
+                        if control_due:
+                            state, actions = self._apply_network_controls(state)
+                            if actions:
+                                self.solver.restart_discrete()
+                                self._accept_frequency(state, restart=True)
+                                self._sample_load_frequency(state, restart=True)
+                                post_event_steps.restart()
+                                discontinuities.append({"time_s": state.t, "before_index": sample_count-1,
+                                                        "after_index": sample_count,
+                                                        "events": actions,
+                                                        "deenergized_bus_ids": sorted(self.network.deenergized_bus_ids)})
+                                previous = None
+                                continue
                         if state.t >= final_s-1e-12:
                             break
                         target = min(final_s, events[position].time_s if position < len(events) else final_s)
@@ -755,6 +784,7 @@ class RMSRunner:
                                 state, _ = self.solver.solve_algebraic(state)
                             self.solver.restart_discrete()
                             self._accept_frequency(state, restart=True)
+                        self._sample_load_frequency(state)
                         steps += 1
             except Exception as exc:
                 failure = f"{type(exc).__name__}: {exc}"

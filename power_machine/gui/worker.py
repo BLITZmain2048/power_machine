@@ -26,7 +26,8 @@ def simulate(root: str, study: dict, queue, cancel_event, commands=None, model=N
         for variable in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
             os.environ[variable] = '1'
         from .native_case import is_native_case, simulate_native
-        if model is not None and is_native_case(model, study) and commands is None:
+        from power_machine.dynamics.standard_rms import has_native_rms
+        if model is not None and commands is None and not has_native_rms(model) and is_native_case(model, study):
             try:
                 simulate_native(root, study, model, queue, cancel_event)
             except InterruptedError:
